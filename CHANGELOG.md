@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+* Reconnect automatically when the Coviva API is unavailable (e.g. HTTP 502 on the access token request):
+  startup is retried with an increasing delay instead of leaving the plugin disconnected until a manual restart
+* Fix child bridge crashes caused by unhandled promise rejections when a reconnection fails
+* Detect silently dead connections (unanswered pings) and reconnect
+* Drop queued commands older than 2 minutes instead of replaying them on reconnection
+
 ## 0.1.44 (2026-11-06)
 ## 0.1.43 (2026-10-28)
 
