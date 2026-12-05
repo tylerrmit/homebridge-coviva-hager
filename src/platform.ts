@@ -107,64 +107,95 @@ export class CovivaHagerPlatform implements DynamicPlatformPlugin {
     // Dynamic Platform plugins should only register new accessories after this event was fired,
     // in order to ensure they weren't added to homebridge already. This event can also be used
     // to start discovery of new accessories.
-    this.api.on('didFinishLaunching', async () => {
-      try {
-        // Open a connection to the Coviva API
-        await this.covivaAPI.login();
+    this.api.on('didFinishLaunching', () => {
+      // Polling and pings are set up straight away, independently of the first
+      // connection: they also take care of reconnecting when the connection is lost
+      this.startTimers();
 
-        // Discover/register new accessories, and get current state information
-        await this.discoverDevices();
-
-        // Set up periodic polling and pings (ONCE)
-
-        // Set up a regular "polling" for device state via "GET:all" every X seconds
-        if (this.pollingInterval >= 60) {
-          this.log.info('Setting polling interval: ' + this.pollingInterval);
-
-          setInterval(() => {
-            try {
-              this.covivaAPI.sendMessage('GET:all');
-            }
-            catch (e) {
-              this.log.warn('Unable to poll device status');
-            }
-          }, this.pollingInterval * 1000);
-        }
-        else if (this.pollingInterval == 0) {
-          this.log.info('Polling interval is zero, not polling for device status');
-        }
-        else {
-          this.log.info('Polling Interval [' + this.pollingInterval + '] is less than the minimum of 60, not polling for device status');
-        }
-
-        // Set up a regular "ping" message to keep the WebSocket connection alive
-        // iOS app seemed to "ping" every 5 seconds, so if it's set to any lower than
-        // that (e.g. 0) then we will not ping at all, to avoid causing a nuissance.
-        // Recommended interval 20 seconds, you could make it much longer, probaly
-        if (this.pingInterval >= 5) {
-          setInterval(() => {
-            try {
-              this.covivaAPI.sendMessage('ping');
-            }
-            catch (e) {
-              this.log.warn('Failed to send ping');
-            }
-          }, this.pingInterval * 1000);
-        }
-        else if (this.pingInterval == 0) {
-          this.log.info('Ping Interval is zero, not sending keepalive pings');
-        }
-        else {
-          this.log.info('Ping Interval [' + this.pingInterval + '] is less than the minimum of 5, not sending keepalive pings');
-        }
-
-        
-      }
-      catch (e) {
-        this.log.error(e instanceof Error ? e.message : String(e));
-        this.log.debug(String(e));
-      }
+      // Connect and discover devices, retrying until it works.
+      // Previously a single failure at startup (e.g. "Request failed with status code 502"
+      // while getting the access token) was logged and the plugin then stayed disconnected
+      // until Homebridge was restarted by hand.
+      this.connectAndDiscover(1);
     });
+  }
+
+  // Open the connection to the Coviva API and discover devices,
+  // retrying with an increasing delay (30 s, 60 s, ... up to 10 min) on failure
+  private async connectAndDiscover(attempt: number): Promise<void> {
+    try {
+      const connected = await this.covivaAPI.login();
+      if (!connected) {
+        throw new Error('unable to connect to Coviva API');
+      }
+
+      // Discover/register new accessories, and get current state information
+      await this.discoverDevices();
+
+      if (attempt > 1) {
+        this.log.info('Connected to Coviva API after %d attempts', attempt);
+      }
+    }
+    catch (e) {
+      const delay = Math.min(30 * Math.pow(2, attempt - 1), 600);
+      this.log.error('Startup failed (attempt %d): %s. Retrying in %d s',
+        attempt, e instanceof Error ? e.message : String(e), delay);
+      setTimeout(() => {
+        this.connectAndDiscover(attempt + 1);
+      }, delay * 1000);
+    }
+  }
+
+  // Set up periodic polling and pings (ONCE)
+  private timersStarted = false;
+
+  private startTimers(): void {
+    if (this.timersStarted) {
+      return;
+    }
+    this.timersStarted = true;
+
+    // Set up a regular "polling" for device state via "GET:all" every X seconds
+    if (this.pollingInterval >= 60) {
+      this.log.info('Setting polling interval: ' + this.pollingInterval);
+
+      setInterval(() => {
+        try {
+          this.covivaAPI.sendMessage('GET:all');
+        }
+        catch (e) {
+          this.log.warn('Unable to poll device status');
+        }
+      }, this.pollingInterval * 1000);
+    }
+    else if (this.pollingInterval == 0) {
+      this.log.info('Polling interval is zero, not polling for device status');
+    }
+    else {
+      this.log.info('Polling Interval [' + this.pollingInterval + '] is less than the minimum of 60, not polling for device status');
+    }
+
+    // Set up a regular "ping" message to keep the WebSocket connection alive
+    // iOS app seemed to "ping" every 5 seconds, so if it's set to any lower than
+    // that (e.g. 0) then we will not ping at all, to avoid causing a nuissance.
+    // Recommended interval 20 seconds, you could make it much longer, probaly
+    // Pings also trigger a reconnection when the connection is not open.
+    if (this.pingInterval >= 5) {
+      setInterval(() => {
+        try {
+          this.covivaAPI.sendMessage('ping');
+        }
+        catch (e) {
+          this.log.warn('Failed to send ping');
+        }
+      }, this.pingInterval * 1000);
+    }
+    else if (this.pingInterval == 0) {
+      this.log.info('Ping Interval is zero, not sending keepalive pings');
+    }
+    else {
+      this.log.info('Ping Interval [' + this.pingInterval + '] is less than the minimum of 5, not sending keepalive pings');
+    }
   }
 
   /*

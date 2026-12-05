@@ -322,10 +322,23 @@ class Session {
   // Public information on whether the WebSocket is currently open
   public wsIsOpen = false;
 
-  // Array of delayed messages to send
-  private _delayed:         string[] = [];
+  // Array of delayed messages to send, with the time (epoch seconds) they were queued
+  private _delayed:         { msg: string; queuedAt: number }[] = [];
 
   private _outstandingPings = 0;
+
+  // Reconnection management:
+  // - only one login attempt at a time (concurrent callers share the same attempt)
+  // - after a failed attempt, background reconnects wait LOGIN_RETRY_DELAY seconds
+  //   so a Coviva outage (e.g. HTTP 502 on /access_token) does not hammer the server
+  private _loginInProgress:  Promise<boolean> | undefined;
+  private _lastLoginFailure  = 0;
+  private static readonly LOGIN_RETRY_DELAY   = 30;  // seconds
+  // Delayed commands older than this are dropped instead of being replayed on
+  // reconnection, so that e.g. a shutter command is not executed hours later
+  private static readonly DELAYED_MESSAGE_TTL = 120; // seconds
+  // Number of unanswered pings after which the connection is considered dead
+  private static readonly MAX_OUTSTANDING_PINGS = 3;
 
   constructor(
     private _username:           string,
@@ -455,21 +468,86 @@ class Session {
   }
 
   // Open a WebSocket connection to the Coviva API, requesting a new
-  // access token first, if rquired
-  public async login(): Promise<void> {
+  // access token first, if required.
+  //
+  // Never throws: resolves to true when the WebSocket is open, false otherwise.
+  // Many callers do not await this method (pings, polling, HomeKit get/set handlers),
+  // so a rejected promise here used to become an unhandled rejection that crashed
+  // the child bridge, which then could not reconnect after restarting if the Coviva
+  // API was still answering with an error (e.g. HTTP 502).
+  //
+  // Concurrent callers share the same attempt.
+  public login(): Promise<boolean> {
+    if (this._loginInProgress !== undefined) {
+      return this._loginInProgress;
+    }
+
+    const attempt = this._doLogin().then(
+      (ok) => {
+        this._loginInProgress = undefined;
+        return ok;
+      },
+      (e) => {
+        this._loginInProgress = undefined;
+        this.log.error('Unexpected error while connecting to Coviva API: ' + Session.errorMessage(e));
+        this._lastLoginFailure = Session.getCurrentEpoch();
+        return false;
+      },
+    );
+
+    this._loginInProgress = attempt;
+    return attempt;
+  }
+
+  // Background reconnection (fire and forget), throttled after a failure
+  public reconnect(): void {
+    const sinceFailure = Session.getCurrentEpoch() - this._lastLoginFailure;
+
+    if (this._loginInProgress === undefined && sinceFailure < Session.LOGIN_RETRY_DELAY) {
+      this.log.debug('Last connection attempt failed %d s ago, waiting before retrying', sinceFailure);
+      return;
+    }
+
+    // login() never rejects
+    this.login();
+  }
+
+  public static errorMessage(e: unknown): string {
+    return e instanceof Error ? e.message : String(e);
+  }
+
+  private async _doLogin(): Promise<boolean> {
     if (!this.hasValidToken()) {
-      await this.requestToken();
+      try {
+        await this.requestToken();
+      }
+      catch (e) {
+        this.log.error('Unable to obtain an access token from Coviva API (' + Session.errorMessage(e) +
+          '), will retry in ' + Session.LOGIN_RETRY_DELAY + ' s');
+        this._lastLoginFailure = Session.getCurrentEpoch();
+        return false;
+      }
+
+      if (!this.hasValidToken()) {
+        this.log.error('No valid access token received from Coviva API, will retry in ' +
+          Session.LOGIN_RETRY_DELAY + ' s');
+        this._lastLoginFailure = Session.getCurrentEpoch();
+        return false;
+      }
     }
 
     // Close any existing connection first
     try {
-      /* eslint-disable @typescript-eslint/no-non-null-assertion */
-      if (typeof this.ws! !== undefined) {
-        this.ws!.close()
+      if (this.ws !== undefined) {
+        if (this._wsSubscription !== undefined) {
+          this._wsSubscription.off();
+          this._wsSubscription = undefined;
+        }
+        this.ws.close();
+        this.ws = undefined;
         this.wsIsOpen = false;
         this.log.info('Closed existing connection to Coviva API');
       }
-      /* eslint-enable @typescript-eslint/no-non-null-assertion */
     }
     catch (e) {
       this.log.debug('Unable to close existing connection');
@@ -478,59 +556,80 @@ class Session {
     this.log.info('Opening WebSocket connection to Coviva API');
 
     try {
-      this.ws = new WebSocket(this.ws_url, 'v2');
+      const ws = new WebSocket(this.ws_url, 'v2');
+      this.ws = ws;
 
-      const ready = new Promise((resolve, reject) => {
-        if (typeof this.ws !== undefined) {
-          /* eslint-disable @typescript-eslint/no-non-null-assertion */
-          this.ws!.onopen  = resolve;
-          this.ws!.onerror = reject;
-          this.ws!.onclose = reject;
-          /* eslint-enable @typescript-eslint/no-non-null-assertion */
-        }
+      await new Promise((resolve, reject) => {
+        ws.onopen  = resolve;
+        ws.onerror = reject;
+        ws.onclose = reject;
       });
-
-      await ready;
 
       // Set up "channels" for subscribing to key "events" on the WebSocket
       this._wsSubscription = new Channel.Subscription([
-        { channel: this.ws, event: 'message', listener: e => this._handleMessage(e) },
-        { channel: this.ws, event: 'close',   listener: e => this._handleClose(e) },
-        { channel: this.ws, event: 'error',   listener: e => this._handleError(e) }
+        { channel: ws, event: 'message', listener: e => this._handleMessage(e) },
+        { channel: ws, event: 'close',   listener: e => this._handleClose(e) },
+        { channel: ws, event: 'error',   listener: e => this._handleError(e) }
       ]).on();
 
       // Record that the WebSocket is currently open
       this.wsIsOpen = true;
+      this._outstandingPings = 0;
+      this._lastLoginFailure = 0;
 
       this.log.info('Opened WebSocket connection to Coviva API');
 
-      // Resend any delayed messages
+      // Resend any delayed messages that are still recent enough
       if (this._delayed.length > 0) {
-        this.log.info('Resending %d delayed messages', this._delayed.length);
+        const now = Session.getCurrentEpoch();
+        const pending = this._delayed;
+        this._delayed = [];
 
-        for (let m=0; m < this._delayed.length; m++) {
-          const msg = this._delayed[m];
+        for (let m = 0; m < pending.length; m++) {
+          const msg = pending[m].msg;
+
+          if (now - pending[m].queuedAt > Session.DELAYED_MESSAGE_TTL) {
+            this.log.warn('Dropping delayed message, too old to be resent: [' + msg + ']');
+            continue;
+          }
 
           this.log.info('WS Resend: [' + msg + ']');
 
-          if (typeof this.ws !== undefined) {
-            try {
-              /* eslint-disable @typescript-eslint/no-non-null-assertion */
-              this.ws!.send(msg);
-              /* eslint-enable @typescript-eslint/no-non-null-assertion */
-            }
-            catch (e) {
-              this.log.warn('Unable to resend message [' + msg + ']');
-            }
+          try {
+            ws.send(msg);
+          }
+          catch (e) {
+            this.log.warn('Unable to resend message [' + msg + ']');
           }
         }
-
-        this._delayed = [];
       }
+
+      return true;
     }
     catch (e) {
-      this.log.info('Unable to connect, retrying on next ping/message');
+      // The token may be the cause (revoked by Coviva), get a new one next time
+      this._expiresOn = 0;
+      this.wsIsOpen = false;
+      this._lastLoginFailure = Session.getCurrentEpoch();
+      this.log.warn('Unable to open WebSocket connection to Coviva API, will retry in ' +
+        Session.LOGIN_RETRY_DELAY + ' s');
+      return false;
     }
+  }
+
+  // Queue a message to be sent once the connection is back, without duplicates
+  private _queueMessage(msg: string): void {
+    for (let i = 0; i < this._delayed.length; i++) {
+      if (this._delayed[i].msg === msg) {
+        this._delayed[i].queuedAt = Session.getCurrentEpoch();
+        return;
+      }
+    }
+    this._delayed.push({ msg: msg, queuedAt: Session.getCurrentEpoch() });
+  }
+
+  private _wsReady(): boolean {
+    return this.ws !== undefined && this.ws.readyState === WebSocket.OPEN;
   }
 
   // Get the device list via "GET:all", in such a way that the caller
@@ -573,10 +672,28 @@ class Session {
     }
 
     if (msg == 'ping') {
+      // Pings are only useful on an open connection: never queue them
+      if (!this._wsReady()) {
+        this.log.debug('Connection to Coviva API not open, reconnecting instead of pinging');
+        this.reconnect();
+        return;
+      }
+
       this._outstandingPings++;
+
+      // No answer to several pings: the connection is silently dead, open a new one
+      if (this._outstandingPings > Session.MAX_OUTSTANDING_PINGS) {
+        this.log.warn('No answer to %d pings, reconnecting to Coviva API', this._outstandingPings - 1);
+        this._outstandingPings = 0;
+        this.wsIsOpen = false;
+        this.reconnect();
+        return;
+      }
+
       if (this._outstandingPings > 1) {
         this.log.warn('Outstanding pings: %d', this._outstandingPings);
       }
+
       try {
         /* eslint-disable @typescript-eslint/no-non-null-assertion */
         this.ws!.send(msg);
@@ -584,37 +701,29 @@ class Session {
       }
       catch (e) {
         this.log.warn('Unable to send ping');
-        this._delayed.push(msg);
-        this.login();
+        this.reconnect();
       }
+      return;
     }
-    
-    /* eslint-disable @typescript-eslint/no-non-null-assertion */
-    else if ((typeof this.ws !== undefined) && (this.ws!.readyState !== WebSocket.CLOSED)) {
+
+    if (this._wsReady()) {
       try {
+        /* eslint-disable @typescript-eslint/no-non-null-assertion */
         this.ws!.send(msg);
+        /* eslint-enable @typescript-eslint/no-non-null-assertion */
+        return;
       }
       catch (e) {
         this.log.warn('Unable to send message [' + msg + ']');
-
-        // Add this message to the list of delayed messages, so we can re-send
-        this._delayed.push(msg);
-
-        // Reconnect
-        this.login();
       }
     }
     else {
-      try {
-        this.log.info('Reopening WebSocket to send message');
-        this._delayed.push(msg);
-        this.login();
-      }
-      catch (e) {
-        this.log.warn('Unable to send message [' + msg + ']');
-      }
+      this.log.info('Connection to Coviva API not open, message will be sent after reconnecting');
     }
-    /* eslint-enable @typescript-eslint/no-non-null-assertion */
+
+    // Keep the message to re-send it once reconnected, then reconnect
+    this._queueMessage(msg);
+    this.reconnect();
   }
 
   public isSupported(profile: number): boolean {
@@ -1208,12 +1317,13 @@ export class CovivaAPI {
   }
 
   // Ask the Session object to create a WebSocket connection to the Coviva API
-  public async login(): Promise<Session> {
-    if (!this.session.wsIsOpen) {
-      await this.session.login();
+  // Resolves to true when the connection is open (never rejects)
+  public async login(): Promise<boolean> {
+    if (this.session.wsIsOpen) {
+      return true;
     }
 
-    return this.session;
+    return this.session.login();
   }
 
   // Two methods to either discover all devices or get all device states... It's the same thing.
