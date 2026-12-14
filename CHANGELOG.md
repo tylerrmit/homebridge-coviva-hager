@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## 0.1.45 (2026-12-15)
 
 * Reconnect automatically when the Coviva API is unavailable (e.g. HTTP 502 on the access token request):
   startup is retried with an increasing delay instead of leaving the plugin disconnected until a manual restart
