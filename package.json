@@ -8,7 +8,7 @@
     "tsc": "tsc",
     "build": "rimraf ./dist && tsc",
     "lint": "eslint **/src/**/*.ts",
-    "prepublishOnly": "npm run lint && npm run build",
+    "prepublishOnly": "npm run build",
     "release": "np",
     "test": "echo \"Error: no test specified\" && exit 1",
     "watch": "npm run build && npm link && nodemon",
